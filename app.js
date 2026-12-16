@@ -283,8 +283,8 @@
   }
   /* Called once the model's own texture loads have finished. Broken textures render black,
      so they are taken off the material and listed as missing. */
-  function analyzeTextures() {
-    var missing = 0;
+  function analyzeTextures(images) {
+    var missing = 0, token = model.token;
     model.entries.forEach(function (e) {
       var m0 = e.mats[0];
       SLOTS.forEach(function (sd) {
@@ -295,19 +295,44 @@
             file = baseName((t.userData && t.userData.src) || t.name) || 'unknown file';
             e.slots[k] = { status: 'missing', file: file, proto: t };
             e.mats.forEach(function (m) { if (m[k] === t) { m[k] = null; m.needsUpdate = true; } });
-            missing++;
+            neutralize(e, k); missing++;
           } else e.slots[k] = { status: 'ok', tex: t };
         } else if ((file = gltfFile(e, k))) {
-          e.slots[k] = { status: 'missing', file: file }; missing++;
+          e.slots[k] = { status: 'missing', file: file }; neutralize(e, k); missing++;
         }
       });
     });
     model.analyzed = true;
-    if (missing) {
-      setGrey(true, true);
-      toast(missing + ' texture' + (missing === 1 ? ' was' : 's were') + ' not found. Showing a grey preview; assign textures under Materials.', 'warn');
-    }
-    renderMaterials(); requestRender();
+    /* image files picked with the model get a second chance, matched by name without extension (e.g. a .png for a .tga) */
+    var retry = missing && images && images.length ? matchFiles(images, false) : Promise.resolve(null);
+    return retry.then(function () {
+      if (token !== model.token) return;
+      var miss = missingCount(), base = 0;
+      model.entries.forEach(function (e) { if (e.slots.map && e.slots.map.status === 'missing') base++; });
+      if (base) {
+        setGrey(true, true);
+        toast(miss + ' texture' + (miss === 1 ? ' was' : 's were') + ' not found. Showing a grey preview; assign textures under Materials.', 'warn');
+      } else if (miss) {
+        toast(miss + ' texture' + (miss === 1 ? ' was' : 's were') + ' not found (normal, roughness or similar maps). Assign them under Materials.', 'warn');
+      }
+      renderMaterials(); requestRender();
+    });
+  }
+  /* Without its map, a white emissive color makes the whole model glow white and full metalness
+     renders near black, so those factors are set aside until the map is assigned. */
+  function neutralize(e, k) {
+    e.saved = e.saved || {};
+    e.mats.forEach(function (m, i) {
+      if (k === 'emissiveMap' && m.emissive) { if (!(i in (e.saved.emissive = e.saved.emissive || {}))) e.saved.emissive[i] = m.emissive.getHex(); m.emissive.setHex(0); }
+      if (k === 'metalnessMap' && 'metalness' in m) { if (!(i in (e.saved.metalness = e.saved.metalness || {}))) e.saved.metalness[i] = m.metalness; m.metalness = 0; }
+    });
+  }
+  function restoreFactor(e, k) {
+    var sv = e.saved || {};
+    e.mats.forEach(function (m, i) {
+      if (k === 'emissiveMap' && sv.emissive && i in sv.emissive) m.emissive.setHex(sv.emissive[i] || 0xffffff);
+      if (k === 'metalnessMap' && sv.metalness && i in sv.metalness) m.metalness = sv.metalness[i];
+    });
   }
   function missingCount() {
     var n = 0;
@@ -320,7 +345,7 @@
     var g = model.greyMap.get(m);
     if (!g) {
       g = new THREE.MeshStandardMaterial({
-        color: 0xa3a7b0, roughness: 0.65, metalness: 0.05, side: m.side,
+        color: 0x3c4048, roughness: 0.7, metalness: 0.05, side: m.side,
         skinning: !!m.skinning, morphTargets: !!m.morphTargets, morphNormals: !!m.morphNormals, flatShading: !!m.flatShading
       });
       model.greyMap.set(m, g);
@@ -364,9 +389,10 @@
         var old = m[slot];
         if (old && old !== tex && cur.status === 'assigned') old.dispose();
         m[slot] = tex;
-        if (slot === 'emissiveMap' && m.emissive && m.emissive.getHex() === 0) m.emissive.setHex(0xffffff);
         m.needsUpdate = true;
       });
+      restoreFactor(entry, slot);
+      if (slot === 'emissiveMap') entry.mats.forEach(function (m) { if (m.emissive && m.emissive.getHex() === 0) m.emissive.setHex(0xffffff); });
       entry.slots[slot] = { status: 'assigned', file: file.name, tex: tex, proto: proto, was: cur.status === 'missing' ? cur.file : cur.was };
       return true;
     });
@@ -375,6 +401,7 @@
     var cur = entry.slots[slot]; if (!cur) return;
     entry.mats.forEach(function (m) { if (m[slot]) { if (cur.status === 'assigned') m[slot].dispose(); m[slot] = null; m.needsUpdate = true; } });
     entry.slots[slot] = cur.was ? { status: 'missing', file: cur.was, proto: cur.proto } : { status: 'none', proto: cur.proto };
+    if (slot === 'emissiveMap' || slot === 'metalnessMap') neutralize(entry, slot);
     renderMaterials(); requestRender();
   }
   function afterAssign(n, label) {
@@ -390,9 +417,7 @@
     }, function (err) { toast(err.message, 'warn'); });
   }
   /* match image files to missing textures by file name (extension ignored, so a .png can stand in for a .tga or .psd) */
-  function addTextureFiles(files) {
-    var imgs = files.filter(isImageFile);
-    if (!imgs.length) { toast('Choose image files (PNG, JPG, WEBP or TGA).', 'warn'); return; }
+  function matchFiles(imgs, allowSingle) {
     var byName = {}, byStem = {}, jobs = [], used = {};
     imgs.forEach(function (f) { var n = f.name.toLowerCase(); byName[n] = f; if (!byStem[stem(n)]) byStem[stem(n)] = f; });
     model.entries.forEach(function (e) {
@@ -402,12 +427,19 @@
         if (f) { used[f.name] = 1; jobs.push(assignTexture(e, k, f).catch(function () { return false; })); }
       });
     });
-    if (!jobs.length && model.entries.length === 1 && model.entries[0].hasUV) {
+    if (allowSingle && !jobs.length && model.entries.length === 1 && model.entries[0].hasUV) {
       used[imgs[0].name] = 1; jobs.push(assignTexture(model.entries[0], 'map', imgs[0]).catch(function () { return false; }));
     }
-    if (!jobs.length) { toast('None of these files match a missing texture. Use Assign… on a material to pick one by hand.', 'warn'); return; }
-    Promise.all(jobs).then(function (r) {
-      var n = r.filter(Boolean).length, skipped = imgs.length - Object.keys(used).length;
+    return Promise.all(jobs).then(function (r) {
+      return { tried: jobs.length, n: r.filter(Boolean).length, used: Object.keys(used).length };
+    });
+  }
+  function addTextureFiles(files) {
+    var imgs = files.filter(isImageFile);
+    if (!imgs.length) { toast('Choose image files (PNG, JPG, WEBP or TGA).', 'warn'); return; }
+    matchFiles(imgs, true).then(function (res) {
+      if (!res.tried) { toast('None of these files match a missing texture. Use Assign… on a material to pick one by hand.', 'warn'); return; }
+      var n = res.n, skipped = imgs.length - res.used;
       afterAssign(n, 'Assigned ' + n + ' texture' + (n === 1 ? '' : 's') + '.' + (skipped ? ' ' + skipped + ' file' + (skipped === 1 ? '' : 's') + ' matched nothing.' : ''));
       if (!n) toast('The matching files could not be read as images.', 'warn');
     });
@@ -484,7 +516,7 @@
   function tagTextureLoads(fn) {
     var protos = [THREE.TextureLoader.prototype, THREE.DataTextureLoader.prototype], orig = protos.map(function (p) { return p.load; });
     protos.forEach(function (p, i) {
-      p.load = function (url) { var t = orig[i].apply(this, arguments); if (t && t.userData) t.userData.src = url; return t; };
+      p.load = function (url) { var t = orig[i].apply(this, arguments); if (t) { t.userData = t.userData || {}; t.userData.src = url; } return t; };
     });
     try { return fn(); } finally { protos.forEach(function (p, i) { p.load = orig[i]; }); }
   }
@@ -542,7 +574,9 @@
       var token = setModel(obj, main.name, { urls: urlList, flipY: ext !== 'glb' && ext !== 'gltf', parser: parser });
       urlList = null;
       toast('Opened ' + main.name);
-      return idle().then(function () { if (token === model.token) analyzeTextures(); });
+      return idle().then(function () {
+        if (token === model.token) return analyzeTextures(files.filter(function (f) { return f !== main && isImageFile(f); }));
+      });
     }).catch(function (err) {
       var m = err && err.message ? err.message : 'The file could not be read.';
       toast('Could not open ' + main.name + '. ' + m + (ext === 'gltf' ? ' Select the .bin and texture files together with the .gltf.' : ''), 'warn');
