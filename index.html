@@ -72,8 +72,31 @@
             <button class="btn" id="btn-load" type="button">Open model…</button>
             <button class="btn" id="btn-sample" type="button">Sample robot</button>
           </div>
-          <input type="file" id="model-file" accept=".glb,.gltf,.fbx,.obj,.stl,.bin,image/*" multiple hidden>
-          <p class="note">Opens GLB, GLTF, FBX, OBJ and STL. For a .gltf or .fbx with separate texture files, select the textures together with the model. OBJ and STL open with a plain material.</p>
+          <input type="file" id="model-file" accept=".glb,.gltf,.fbx,.obj,.stl,.bin,.tga,image/*" multiple hidden>
+          <p class="note">Opens GLB, GLTF, FBX, OBJ and STL. For a .gltf or .fbx with separate texture files, select the textures together with the model. Missing textures can be added afterwards under Materials.</p>
+        </div>
+      </details>
+
+      <details class="group reveal" open>
+        <summary>Materials</summary>
+        <div class="body">
+          <div class="field">
+            <span class="lbl" id="lbl-shading">Preview</span>
+            <div class="seg" role="radiogroup" aria-labelledby="lbl-shading">
+              <label><input type="radio" name="shading" value="textured" checked><span>Textured</span></label>
+              <label><input type="radio" name="shading" value="grey"><span>Grey</span></label>
+            </div>
+            <p class="note">Grey shows the shape without materials. Exports use the same look as the preview.</p>
+          </div>
+          <div class="warn" id="tex-warn" role="status" hidden></div>
+          <div class="field">
+            <span class="lbl" id="mat-count">No materials</span>
+            <ul class="mats" id="mat-list"></ul>
+          </div>
+          <div class="btnrow"><button class="btn" id="btn-tex-files" type="button">Add texture files…</button></div>
+          <input type="file" id="tex-files" accept="image/*,.tga" multiple hidden>
+          <input type="file" id="tex-one" accept="image/*,.tga" hidden>
+          <p class="note">Add texture files matches images to missing textures by file name; a PNG can stand in for a TGA or PSD of the same name. You can also drop images on the preview.</p>
         </div>
       </details>
 
@@ -195,6 +218,7 @@
 <script src="vendor/GLTFLoader.js"></script>
 <script src="vendor/OBJLoader.js"></script>
 <script src="vendor/STLLoader.js"></script>
+<script src="vendor/TGALoader.js"></script>
 <script src="vendor/FBXLoader.js"></script>
 <script src="app.js"></script>
 </body>

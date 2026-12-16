@@ -2357,6 +2357,12 @@
 				} );
 				return texture;
 
+			} ).catch( function () {
+
+				// Patched: a missing or unreadable texture no longer fails the whole model.
+				console.error( 'THREE.GLTFLoader: Couldn\'t load texture', sourceURI );
+				return null;
+
 			} );
 
 		}
@@ -2374,7 +2380,7 @@
 			const parser = this;
 			return this.getDependency( 'texture', mapDef.index ).then( function ( texture ) {
 
-				// Materials sample aoMap from UV set 1 and other maps from UV set 0 - this can't be configured
+				if ( ! texture ) return null; // Materials sample aoMap from UV set 1 and other maps from UV set 0 - this can't be configured
 				// However, we will copy UV set 0 to UV set 1 on demand for aoMap
 				if ( mapDef.texCoord !== undefined && mapDef.texCoord != 0 && ! ( mapName === 'aoMap' && mapDef.texCoord == 1 ) ) {
 

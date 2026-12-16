@@ -177,9 +177,12 @@
     });
     return Math.round(t);
   }
-  function setModel(obj, name) {
+  function setModel(obj, name, info) {
+    info = info || {};
     stripExtras(obj);
+    resetModelState();
     while (holder.children.length) { var old = holder.children[0]; holder.remove(old); disposeObject(old); }
+    model.urls = info.urls || []; model.flipY = info.flipY !== false; model.parser = info.parser || null;
     var wrap = new THREE.Group();
     wrap.add(obj);
     obj.updateMatrixWorld(true);
@@ -191,7 +194,10 @@
     holder.add(wrap);
     $('#model-name').textContent = name;
     $('#model-meta').textContent = countTris(obj).toLocaleString() + ' triangles';
+    collectMaterials(obj);
+    renderMaterials();
     applyTransform();
+    return model.token;
   }
   function buildSample() {
     var g = new THREE.Group();
@@ -210,32 +216,313 @@
     add(new THREE.BoxGeometry(0.3, 0.5, 0.3), mat(0x59627a), 0.3, -0.85, 0);
     return g;
   }
-  function loadSample() { setModel(buildSample(), 'Sample robot'); }
+  function loadSample() { setModel(buildSample(), 'Sample robot'); analyzeTextures(); }
+
+  /* ---------- materials and textures ---------- */
+  var SLOTS = [
+    ['map', 'Base color'], ['normalMap', 'Normal'], ['emissiveMap', 'Emissive'], ['roughnessMap', 'Roughness'],
+    ['metalnessMap', 'Metalness'], ['specularMap', 'Specular'], ['bumpMap', 'Bump'], ['alphaMap', 'Alpha']
+  ];
+  var ALWAYS = { map: 1, normalMap: 1 };
+  var GLTF_REFS = {
+    map: ['pbrMetallicRoughness', 'baseColorTexture'], normalMap: [null, 'normalTexture'], emissiveMap: [null, 'emissiveTexture'],
+    roughnessMap: ['pbrMetallicRoughness', 'metallicRoughnessTexture'], metalnessMap: ['pbrMetallicRoughness', 'metallicRoughnessTexture']
+  };
+  var IMG_FILE_RE = /\.(png|jpe?g|webp|gif|bmp|tga|avif)$/i;
+  var model = { token: 0, entries: [], meshes: [], grey: false, greyMap: new Map(), urls: [], flipY: true, parser: null, analyzed: false };
+
+  function baseName(s) {
+    s = String(s || '').split('?')[0].split(/[\\\/]/).pop();
+    try { s = decodeURIComponent(s); } catch (e) {}
+    return s;
+  }
+  function stem(n) { var i = n.lastIndexOf('.'); return (i > 0 ? n.slice(0, i) : n).toLowerCase(); }
+  function isImageFile(f) { return IMG_FILE_RE.test(f.name) || /^image\//.test(f.type || ''); }
+
+  function resetModelState() {
+    if (model.grey) setGrey(false, true);
+    model.greyMap.forEach(function (g) { g.dispose(); });
+    model.greyMap = new Map();
+    model.urls.forEach(function (u) { URL.revokeObjectURL(u); });
+    model.urls = []; model.entries = []; model.meshes = []; model.parser = null; model.analyzed = false;
+    model.token++;
+  }
+  function collectMaterials(obj) {
+    var groups = new Map();
+    obj.traverse(function (n) {
+      if (!n.isMesh || !n.material) return;
+      model.meshes.push({ mesh: n, orig: n.material });
+      var hasUV = !!(n.geometry && n.geometry.attributes && n.geometry.attributes.uv);
+      (Array.isArray(n.material) ? n.material : [n.material]).forEach(function (m) {
+        var a = model.parser && model.parser.associations.get(m);
+        var key = a && a.type === 'materials' ? 'gltf' + a.index : m;
+        var e = groups.get(key);
+        if (!e) {
+          e = { name: m.name || '', mats: [], hasUV: false, gltfIndex: a && a.type === 'materials' ? a.index : -1, slots: {} };
+          groups.set(key, e); model.entries.push(e);
+        }
+        if (e.mats.indexOf(m) < 0) e.mats.push(m);
+        if (hasUV) e.hasUV = true;
+      });
+    });
+  }
+  function texBroken(t) {
+    var im = t.image;
+    if (!im) return true;
+    if (typeof HTMLImageElement !== 'undefined' && im instanceof HTMLImageElement) return !im.naturalWidth;
+    return !(im.width > 0);
+  }
+  function gltfFile(entry, slot) {
+    var json = model.parser && model.parser.json, r = GLTF_REFS[slot];
+    if (!json || !r || entry.gltfIndex < 0) return null;
+    var def = (json.materials || [])[entry.gltfIndex]; if (!def) return null;
+    var host = r[0] ? def[r[0]] : def, ref = host && host[r[1]];
+    if (!ref) return null;
+    var tex = (json.textures || [])[ref.index], img = tex && (json.images || [])[tex.source];
+    return img ? (img.uri && !/^data:/.test(img.uri) ? baseName(img.uri) : (img.name || 'embedded image')) : 'texture ' + ref.index;
+  }
+  /* Called once the model's own texture loads have finished. Broken textures render black,
+     so they are taken off the material and listed as missing. */
+  function analyzeTextures() {
+    var missing = 0;
+    model.entries.forEach(function (e) {
+      var m0 = e.mats[0];
+      SLOTS.forEach(function (sd) {
+        var k = sd[0]; if (!(k in m0)) return;
+        var t = m0[k], file;
+        if (t && t.isTexture) {
+          if (texBroken(t)) {
+            file = baseName((t.userData && t.userData.src) || t.name) || 'unknown file';
+            e.slots[k] = { status: 'missing', file: file, proto: t };
+            e.mats.forEach(function (m) { if (m[k] === t) { m[k] = null; m.needsUpdate = true; } });
+            missing++;
+          } else e.slots[k] = { status: 'ok', tex: t };
+        } else if ((file = gltfFile(e, k))) {
+          e.slots[k] = { status: 'missing', file: file }; missing++;
+        }
+      });
+    });
+    model.analyzed = true;
+    if (missing) {
+      setGrey(true, true);
+      toast(missing + ' texture' + (missing === 1 ? ' was' : 's were') + ' not found. Showing a grey preview; assign textures under Materials.', 'warn');
+    }
+    renderMaterials(); requestRender();
+  }
+  function missingCount() {
+    var n = 0;
+    model.entries.forEach(function (e) { Object.keys(e.slots).forEach(function (k) { if (e.slots[k].status === 'missing') n++; }); });
+    return n;
+  }
+
+  /* grey (clay) preview: swaps every mesh to a plain grey material, also used for export */
+  function greyFor(m) {
+    var g = model.greyMap.get(m);
+    if (!g) {
+      g = new THREE.MeshStandardMaterial({
+        color: 0xa3a7b0, roughness: 0.65, metalness: 0.05, side: m.side,
+        skinning: !!m.skinning, morphTargets: !!m.morphTargets, morphNormals: !!m.morphNormals, flatShading: !!m.flatShading
+      });
+      model.greyMap.set(m, g);
+    }
+    return g;
+  }
+  function setGrey(on, quiet) {
+    model.grey = !!on;
+    model.meshes.forEach(function (r) {
+      r.mesh.material = !on ? r.orig : Array.isArray(r.orig) ? r.orig.map(greyFor) : greyFor(r.orig);
+    });
+    checked('shading', on ? 'grey' : 'textured');
+    if (!quiet) renderMaterials();
+    requestRender();
+  }
+
+  /* assigning image files to texture slots */
+  function loadImageTexture(file) {
+    var url = URL.createObjectURL(file); model.urls.push(url);
+    var tga = /\.tga$/i.test(file.name);
+    return new Promise(function (res, rej) {
+      var L = tga ? new THREE.TGALoader() : new THREE.TextureLoader();
+      L.load(url, function (t) { t.image && t.image.width > 0 ? res(t) : rej(new Error(file.name + ' has no image data.')); },
+        undefined, function () { rej(new Error(file.name + ' could not be read as an image.')); });
+    });
+  }
+  function assignTexture(entry, slot, file) {
+    var token = model.token;
+    return loadImageTexture(file).then(function (tex) {
+      if (token !== model.token) { tex.dispose(); return false; }
+      var cur = entry.slots[slot] || {}, proto = cur.proto || (cur.tex && cur.tex.isTexture ? cur.tex : null);
+      if (proto) {
+        tex.wrapS = proto.wrapS; tex.wrapT = proto.wrapT; tex.repeat.copy(proto.repeat);
+        tex.offset.copy(proto.offset); tex.center.copy(proto.center); tex.rotation = proto.rotation;
+      } else tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.flipY = model.flipY;
+      if (slot === 'map' || slot === 'emissiveMap') tex.encoding = THREE.sRGBEncoding;
+      tex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+      tex.needsUpdate = true;
+      entry.mats.forEach(function (m) {
+        var old = m[slot];
+        if (old && old !== tex && cur.status === 'assigned') old.dispose();
+        m[slot] = tex;
+        if (slot === 'emissiveMap' && m.emissive && m.emissive.getHex() === 0) m.emissive.setHex(0xffffff);
+        m.needsUpdate = true;
+      });
+      entry.slots[slot] = { status: 'assigned', file: file.name, tex: tex, proto: proto, was: cur.status === 'missing' ? cur.file : cur.was };
+      return true;
+    });
+  }
+  function clearTexture(entry, slot) {
+    var cur = entry.slots[slot]; if (!cur) return;
+    entry.mats.forEach(function (m) { if (m[slot]) { if (cur.status === 'assigned') m[slot].dispose(); m[slot] = null; m.needsUpdate = true; } });
+    entry.slots[slot] = cur.was ? { status: 'missing', file: cur.was, proto: cur.proto } : { status: 'none', proto: cur.proto };
+    renderMaterials(); requestRender();
+  }
+  function afterAssign(n, label) {
+    if (!n) return;
+    if (model.grey) setGrey(false, true);
+    renderMaterials(); requestRender();
+    toast(label);
+  }
+  function assignOne(entry, slot, file) {
+    if (!file) return;
+    assignTexture(entry, slot, file).then(function (ok) {
+      afterAssign(ok ? 1 : 0, 'Assigned ' + file.name + ' to ' + (entry.name || 'material') + '.');
+    }, function (err) { toast(err.message, 'warn'); });
+  }
+  /* match image files to missing textures by file name (extension ignored, so a .png can stand in for a .tga or .psd) */
+  function addTextureFiles(files) {
+    var imgs = files.filter(isImageFile);
+    if (!imgs.length) { toast('Choose image files (PNG, JPG, WEBP or TGA).', 'warn'); return; }
+    var byName = {}, byStem = {}, jobs = [], used = {};
+    imgs.forEach(function (f) { var n = f.name.toLowerCase(); byName[n] = f; if (!byStem[stem(n)]) byStem[stem(n)] = f; });
+    model.entries.forEach(function (e) {
+      Object.keys(e.slots).forEach(function (k) {
+        var s = e.slots[k]; if (s.status !== 'missing') return;
+        var n = s.file.toLowerCase(), f = byName[n] || byStem[stem(n)];
+        if (f) { used[f.name] = 1; jobs.push(assignTexture(e, k, f).catch(function () { return false; })); }
+      });
+    });
+    if (!jobs.length && model.entries.length === 1 && model.entries[0].hasUV) {
+      used[imgs[0].name] = 1; jobs.push(assignTexture(model.entries[0], 'map', imgs[0]).catch(function () { return false; }));
+    }
+    if (!jobs.length) { toast('None of these files match a missing texture. Use Assign… on a material to pick one by hand.', 'warn'); return; }
+    Promise.all(jobs).then(function (r) {
+      var n = r.filter(Boolean).length, skipped = imgs.length - Object.keys(used).length;
+      afterAssign(n, 'Assigned ' + n + ' texture' + (n === 1 ? '' : 's') + '.' + (skipped ? ' ' + skipped + ' file' + (skipped === 1 ? '' : 's') + ' matched nothing.' : ''));
+      if (!n) toast('The matching files could not be read as images.', 'warn');
+    });
+  }
+
+  function thumbURL(tex) {
+    try {
+      var im = tex && tex.image; if (!im || !(im.width > 0)) return '';
+      if (im.data) {
+        var t = document.createElement('canvas'); t.width = im.width; t.height = im.height;
+        t.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(im.data.buffer, im.data.byteOffset, im.width * im.height * 4), im.width, im.height), 0, 0);
+        im = t;
+      }
+      var c = document.createElement('canvas'); c.width = c.height = 44;
+      c.getContext('2d').drawImage(im, 0, 0, 44, 44);
+      return c.toDataURL();
+    } catch (e) { return ''; }
+  }
+  var pickTarget = null;
+  function renderMaterials() {
+    var host = $('#mat-list'); host.textContent = '';
+    var miss = missingCount(), warn = $('#tex-warn');
+    warn.hidden = !miss;
+    if (miss) {
+      var names = [];
+      model.entries.forEach(function (e) { Object.keys(e.slots).forEach(function (k) { var s = e.slots[k]; if (s.status === 'missing' && names.indexOf(s.file) < 0) names.push(s.file); }); });
+      warn.textContent = miss + ' texture' + (miss === 1 ? ' is' : 's are') + ' missing: ' + names.slice(0, 6).join(', ') + (names.length > 6 ? ' and ' + (names.length - 6) + ' more' : '') +
+        '. Add the files with "Add texture files…" (matched by name), assign them per material below, or keep the grey preview.';
+    }
+    checked('shading', model.grey ? 'grey' : 'textured');
+    $('#mat-count').textContent = model.entries.length ? model.entries.length + ' material' + (model.entries.length === 1 ? '' : 's') : 'No materials';
+    model.entries.forEach(function (e, i) {
+      var li = document.createElement('li'); li.className = 'mat';
+      var head = document.createElement('div'); head.className = 'pname'; head.textContent = e.name || 'Material ' + (i + 1);
+      var em = Object.keys(e.slots).filter(function (k) { return e.slots[k].status === 'missing'; }).length;
+      if (em) { var tg = document.createElement('span'); tg.className = 'tag warn-tag'; tg.textContent = em + ' missing'; head.appendChild(tg); }
+      li.appendChild(head);
+      if (!e.hasUV) {
+        var nn = document.createElement('p'); nn.className = 'note'; nn.textContent = 'This mesh has no texture coordinates, so textures cannot be shown on it.';
+        li.appendChild(nn); host.appendChild(li); return;
+      }
+      SLOTS.forEach(function (sd) {
+        var k = sd[0], s = e.slots[k];
+        if (!(k in e.mats[0]) || (!ALWAYS[k] && !s)) return;
+        var st = s ? s.status : 'none';
+        var row = document.createElement('div'); row.className = 'slot';
+        var th = document.createElement('span'); th.className = 'slot-thumb' + (st === 'missing' ? ' missing' : '');
+        var url = (st === 'ok' || st === 'assigned') ? thumbURL(s.tex) : '';
+        if (url) th.style.backgroundImage = 'url("' + url + '")';
+        var info = document.createElement('div'); info.className = 'slot-info';
+        var lb = document.createElement('div'); lb.className = 'slot-lbl'; lb.textContent = sd[1];
+        var meta = document.createElement('div'); meta.className = 'pmeta' + (st === 'missing' ? ' is-missing' : '');
+        meta.textContent = st === 'missing' ? 'Missing · ' + s.file : st === 'assigned' ? 'Assigned · ' + s.file : st === 'ok' ? 'From model' : 'None';
+        info.appendChild(lb); info.appendChild(meta);
+        var btns = document.createElement('div'); btns.className = 'pbtns';
+        var as = document.createElement('button'); as.type = 'button'; as.className = 'btn small'; as.textContent = st === 'none' || st === 'missing' ? 'Assign…' : 'Replace…';
+        as.setAttribute('aria-label', as.textContent.replace('…', '') + ' ' + sd[1].toLowerCase() + ' texture for ' + (e.name || 'material ' + (i + 1)));
+        as.addEventListener('click', function () { pickTarget = { e: e, k: k, token: model.token }; $('#tex-one').click(); });
+        btns.appendChild(as);
+        if (st === 'ok' || st === 'assigned') {
+          var cl = document.createElement('button'); cl.type = 'button'; cl.className = 'btn small'; cl.textContent = 'Clear';
+          cl.setAttribute('aria-label', 'Clear ' + sd[1].toLowerCase() + ' texture for ' + (e.name || 'material ' + (i + 1)));
+          cl.addEventListener('click', function () { clearTexture(e, k); });
+          btns.appendChild(cl);
+        }
+        row.appendChild(th); row.appendChild(info); row.appendChild(btns); li.appendChild(row);
+      });
+      host.appendChild(li);
+    });
+  }
 
   /* ---------- loading user models ---------- */
+  /* tags textures with the path they were requested from, so missing ones can be named */
+  function tagTextureLoads(fn) {
+    var protos = [THREE.TextureLoader.prototype, THREE.DataTextureLoader.prototype], orig = protos.map(function (p) { return p.load; });
+    protos.forEach(function (p, i) {
+      p.load = function (url) { var t = orig[i].apply(this, arguments); if (t && t.userData) t.userData.src = url; return t; };
+    });
+    try { return fn(); } finally { protos.forEach(function (p, i) { p.load = orig[i]; }); }
+  }
   function loadFiles(fileList) {
     var files = Array.prototype.slice.call(fileList || []);
     var main = files.filter(function (f) { return /\.(glb|gltf|fbx|obj|stl)$/i.test(f.name); })[0];
-    if (!main) { toast('Choose a .glb, .gltf, .fbx, .obj or .stl file.', 'warn'); return Promise.resolve(); }
+    if (!main) {
+      if (files.length && files.every(isImageFile) && model.entries.length) { addTextureFiles(files); return Promise.resolve(); }
+      toast('Choose a .glb, .gltf, .fbx, .obj or .stl file.', 'warn'); return Promise.resolve();
+    }
     var ext = main.name.split('.').pop().toLowerCase();
     var urls = {};
     files.forEach(function (f) { if (f !== main) urls[f.name.toLowerCase()] = URL.createObjectURL(f); });
-    var manager = new THREE.LoadingManager();
+    var manager = new THREE.LoadingManager(), pending = 0, waiters = [];
+    var itemStart = manager.itemStart, itemEnd = manager.itemEnd;
+    manager.itemStart = function (u) { pending++; itemStart.call(manager, u); };
+    manager.itemEnd = function (u) {
+      itemEnd.call(manager, u);
+      if (--pending <= 0) { pending = 0; waiters.splice(0).forEach(function (f) { setTimeout(f, 0); }); }
+    };
+    function idle() {
+      return new Promise(function (res) { if (!pending) setTimeout(res, 0); else { waiters.push(res); setTimeout(res, 20000); } });
+    }
     manager.setURLModifier(function (u) {
-      var base = u.split('?')[0].split(/[\\\/]/).pop();
-      try { base = decodeURIComponent(base); } catch (e) {}
-      return urls[base.toLowerCase()] || u;
+      if (/^(blob|data):/.test(u)) return u;
+      return urls[baseName(u).toLowerCase()] || u;
     });
+    if (THREE.TGALoader) manager.addHandler(/\.tga$/i, new THREE.TGALoader(manager));
     toast('Opening ' + main.name + '…');
-    var job;
+    var job, parser = null;
     if (ext === 'glb' || ext === 'gltf') {
       job = (ext === 'gltf' ? main.text() : main.arrayBuffer()).then(function (data) {
         return new Promise(function (res, rej) {
-          new THREE.GLTFLoader(manager).parse(data, '', function (gltf) { res(gltf.scene); }, rej);
+          new THREE.GLTFLoader(manager).parse(data, '', function (gltf) { parser = gltf.parser; res(gltf.scene); }, rej);
         });
       });
     } else if (ext === 'fbx') {
-      job = main.arrayBuffer().then(function (b) { return new THREE.FBXLoader(manager).parse(b, ''); });
+      job = main.arrayBuffer().then(function (b) { return tagTextureLoads(function () { return new THREE.FBXLoader(manager).parse(b, ''); }); });
     } else if (ext === 'obj') {
       job = main.text().then(function (t) {
         var o = new THREE.OBJLoader().parse(t);
@@ -249,14 +536,18 @@
         return new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xb8c0d0, roughness: 0.55, metalness: 0.1 }));
       });
     }
+    var urlList = Object.keys(urls).map(function (k) { return urls[k]; });
     return job.then(function (obj) {
-      setModel(obj, main.name);
+      /* object URLs stay alive until the next model: FBX textures keep loading after parse returns */
+      var token = setModel(obj, main.name, { urls: urlList, flipY: ext !== 'glb' && ext !== 'gltf', parser: parser });
+      urlList = null;
       toast('Opened ' + main.name);
+      return idle().then(function () { if (token === model.token) analyzeTextures(); });
     }).catch(function (err) {
       var m = err && err.message ? err.message : 'The file could not be read.';
       toast('Could not open ' + main.name + '. ' + m + (ext === 'gltf' ? ' Select the .bin and texture files together with the .gltf.' : ''), 'warn');
     }).then(function () {
-      Object.keys(urls).forEach(function (k) { URL.revokeObjectURL(urls[k]); });
+      if (urlList) urlList.forEach(function (u) { URL.revokeObjectURL(u); });
     });
   }
 
@@ -746,6 +1037,7 @@
       else if (t.name === 'alpha') state.alpha = t.value;
       else if (t.name === 'bgmode') state.bgMode = t.value;
       else if (t.id === 'size') state.size = +t.value;
+      else if (t.name === 'shading') { setGrey(t.value === 'grey'); return; }
       else return;
       syncAll(); persist();
     });
@@ -766,6 +1058,12 @@
     $('#btn-load').addEventListener('click', function () { $('#model-file').click(); });
     $('#model-file').addEventListener('change', function (e) { loadFiles(e.target.files); e.target.value = ''; });
     $('#btn-sample').addEventListener('click', function () { loadSample(); });
+    $('#btn-tex-files').addEventListener('click', function () { $('#tex-files').click(); });
+    $('#tex-files').addEventListener('change', function (e) { addTextureFiles(Array.prototype.slice.call(e.target.files)); e.target.value = ''; });
+    $('#tex-one').addEventListener('change', function (e) {
+      var f = e.target.files[0], t = pickTarget; e.target.value = ''; pickTarget = null;
+      if (f && t && t.token === model.token) assignOne(t.e, t.k, f);
+    });
     $('#btn-bg').addEventListener('click', function () { $('#bg-file').click(); });
     $('#bg-file').addEventListener('change', function (e) { importBgImage(e.target.files[0]); e.target.value = ''; });
     $('#btn-bg-clear').addEventListener('click', function () {
