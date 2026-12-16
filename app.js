@@ -392,6 +392,11 @@
         m.needsUpdate = true;
       });
       restoreFactor(entry, slot);
+      /* a solid base color multiplies the texture (grey x yellow = dark yellow), so assigning a base color map resets it to white */
+      if (slot === 'map' && cur.status !== 'assigned') {
+        entry.savedColor = entry.mats.map(function (m) { return m.color ? m.color.getHex() : null; });
+        entry.mats.forEach(function (m) { if (m.color) m.color.setHex(0xffffff); });
+      }
       if (slot === 'emissiveMap') entry.mats.forEach(function (m) { if (m.emissive && m.emissive.getHex() === 0) m.emissive.setHex(0xffffff); });
       entry.slots[slot] = { status: 'assigned', file: file.name, tex: tex, proto: proto, was: cur.status === 'missing' ? cur.file : cur.was };
       return true;
@@ -402,6 +407,10 @@
     entry.mats.forEach(function (m) { if (m[slot]) { if (cur.status === 'assigned') m[slot].dispose(); m[slot] = null; m.needsUpdate = true; } });
     entry.slots[slot] = cur.was ? { status: 'missing', file: cur.was, proto: cur.proto } : { status: 'none', proto: cur.proto };
     if (slot === 'emissiveMap' || slot === 'metalnessMap') neutralize(entry, slot);
+    if (slot === 'map' && entry.savedColor) {
+      entry.mats.forEach(function (m, i) { if (m.color && entry.savedColor[i] != null) m.color.setHex(entry.savedColor[i]); });
+      entry.savedColor = null;
+    }
     renderMaterials(); requestRender();
   }
   function afterAssign(n, label) {
@@ -477,6 +486,23 @@
       var em = Object.keys(e.slots).filter(function (k) { return e.slots[k].status === 'missing'; }).length;
       if (em) { var tg = document.createElement('span'); tg.className = 'tag warn-tag'; tg.textContent = em + ' missing'; head.appendChild(tg); }
       li.appendChild(head);
+      if (e.mats[0].color && e.mats[0].color.isColor) {
+        var tint = document.createElement('div'); tint.className = 'bgrow tint';
+        var ci = document.createElement('input'); ci.type = 'color'; ci.value = '#' + e.mats[0].color.getHexString();
+        ci.setAttribute('aria-label', 'Tint color for ' + (e.name || 'material ' + (i + 1)));
+        var hx = document.createElement('span'); hx.className = 'mono muted'; hx.textContent = 'Tint ' + ci.value.toUpperCase();
+        ci.addEventListener('input', function () {
+          e.mats.forEach(function (m) { if (m.color) m.color.setStyle(ci.value); });
+          hx.textContent = 'Tint ' + ci.value.toUpperCase(); requestRender();
+        });
+        var wb = document.createElement('button'); wb.type = 'button'; wb.className = 'btn small'; wb.textContent = 'White';
+        wb.setAttribute('aria-label', 'Set tint to white for ' + (e.name || 'material ' + (i + 1)));
+        wb.addEventListener('click', function () {
+          e.mats.forEach(function (m) { if (m.color) m.color.setHex(0xffffff); });
+          ci.value = '#ffffff'; hx.textContent = 'Tint #FFFFFF'; requestRender();
+        });
+        tint.appendChild(ci); tint.appendChild(hx); tint.appendChild(wb); li.appendChild(tint);
+      }
       if (!e.hasUV) {
         var nn = document.createElement('p'); nn.className = 'note'; nn.textContent = 'This mesh has no texture coordinates, so textures cannot be shown on it.';
         li.appendChild(nn); host.appendChild(li); return;
